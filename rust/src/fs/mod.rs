@@ -5,7 +5,11 @@
 pub mod chunk;
 pub mod device;
 pub mod error;
+pub mod root;
+pub mod search;
 pub mod superblock;
+#[cfg(test)]
+mod testutil;
 pub mod tree_block;
 
 pub use error::{Error, Result};
@@ -22,7 +26,7 @@ use crate::fs::superblock::check_compatibility;
 use crate::fs::tree_block::{read_tree_block, Check};
 
 /// Where the root node of a tree is, and what it must be like.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RootNode {
     pub bytenr: u64,
     pub level: u8,
@@ -181,117 +185,12 @@ fn read_chunk_tree(fs: &mut Fs, mixed: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::consts::{block_group, csum_type, limits};
-    use crate::disk::{csum, Chunk, DiskKey, Header, Item};
-    use crate::fs::superblock::tests::{update_csum, valid_superblock};
-    use zerocopy::{FromZeros, IntoBytes};
-
-    const SYSTEM_START: u64 = 0x100000;
-    const CHUNK_ROOT: u64 = 0x110000;
-    const DATA_START: u64 = 0x200000;
-    const NODESIZE: usize = 16384;
-    const HEADER_SIZE: usize = size_of::<Header>();
-
-    /// A chunk of 1MiB, which is on the device at the same address.
-    fn chunk_item(flags: u64, start: u64) -> Vec<u8> {
-        let mut chunk = Chunk::new_zeroed();
-        chunk.length = (1u64 << 20).into();
-        chunk.stripe_len = (64u64 << 10).into();
-        chunk.r#type = flags.into();
-        chunk.sector_size = 4096.into();
-        chunk.num_stripes = 1.into();
-        chunk.sub_stripes = 1.into();
-        chunk.stripe.devid = 1.into();
-        chunk.stripe.offset = start.into();
-        chunk.as_bytes().to_vec()
-    }
-
-    fn chunk_key(start: u64) -> DiskKey {
-        DiskKey {
-            objectid: objectid::FIRST_CHUNK_TREE.into(),
-            r#type: KeyType::CHUNK_ITEM.0,
-            offset: start.into(),
-        }
-    }
-
-    /// The chunk tree: a leaf with the system chunk and a data chunk.
-    fn chunk_tree_leaf() -> Vec<u8> {
-        let chunks = [
-            (SYSTEM_START, chunk_item(block_group::SYSTEM, SYSTEM_START)),
-            (DATA_START, chunk_item(block_group::DATA, DATA_START)),
-        ];
-
-        let mut header = Header::new_zeroed();
-        header.bytenr = CHUNK_ROOT.into();
-        header.fsid = [0x11; 16];
-        header.generation = 5.into();
-        header.owner = objectid::CHUNK_TREE.into();
-        header.nritems = (chunks.len() as u32).into();
-
-        let mut buf = vec![0u8; NODESIZE];
-        buf[..HEADER_SIZE].copy_from_slice(header.as_bytes());
-        let mut data_end = NODESIZE - HEADER_SIZE;
-        for (i, (start, data)) in chunks.iter().enumerate() {
-            data_end -= data.len();
-            let item = Item {
-                key: chunk_key(*start),
-                offset: (data_end as u32).into(),
-                size: (data.len() as u32).into(),
-            };
-            let at = HEADER_SIZE + i * size_of::<Item>();
-            buf[at..at + size_of::<Item>()].copy_from_slice(item.as_bytes());
-            buf[HEADER_SIZE + data_end..][..data.len()].copy_from_slice(data);
-        }
-        let csum = csum::compute(csum_type::CRC32, &buf[limits::CSUM_SIZE..]).unwrap();
-        buf[..limits::CSUM_SIZE].copy_from_slice(&csum);
-        buf
-    }
-
-    /// A device of 3MiB with a chunk tree, and the superblock with the system
-    /// chunk in its array.
-    fn device_image() -> Vec<u8> {
-        let mut sb = valid_superblock();
-        sb.chunk_root = CHUNK_ROOT.into();
-        sb.chunk_root_generation = 5.into();
-        sb.root = 0x120000.into();
-        sb.generation = 6.into();
-        sb.dev_item.devid = 1.into();
-
-        let array = [
-            chunk_key(SYSTEM_START).as_bytes(),
-            &chunk_item(block_group::SYSTEM, SYSTEM_START),
-        ]
-        .concat();
-        assert_eq!(array.len(), sb.sys_chunk_array_size.get() as usize);
-        sb.sys_chunk_array[..array.len()].copy_from_slice(&array);
-        update_csum(&mut sb);
-
-        let mut image = vec![0u8; 3 << 20];
-        image[super_offset(0) as usize..][..4096].copy_from_slice(sb.as_bytes());
-        image[CHUNK_ROOT as usize..][..NODESIZE].copy_from_slice(&chunk_tree_leaf());
-        image
-    }
-
-    struct TestDevice(PathBuf);
-
-    impl TestDevice {
-        fn new(name: &str, image: &[u8]) -> TestDevice {
-            let path =
-                std::env::temp_dir().join(format!("btrfs-fs-{}-{name}.img", std::process::id()));
-            std::fs::write(&path, image).unwrap();
-            TestDevice(path)
-        }
-    }
-
-    impl Drop for TestDevice {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
+    use crate::disk::consts::block_group;
+    use crate::fs::testutil::*;
 
     #[test]
     fn open_reads_the_chunk_tree() {
-        let device = TestDevice::new("open", &device_image());
+        let device = TestDevice::new("open", &device_image((0x120000, 0), &[]));
         let fs = Fs::open(&device.0, &[]).unwrap();
 
         assert_eq!(fs.chunks.len(), 2);
@@ -310,7 +209,7 @@ mod tests {
 
     #[test]
     fn tree_blocks_are_checked() {
-        let device = TestDevice::new("check", &device_image());
+        let device = TestDevice::new("check", &device_image((0x120000, 0), &[]));
         let fs = Fs::open(&device.0, &[]).unwrap();
 
         let good = Check {
@@ -342,7 +241,7 @@ mod tests {
 
     #[test]
     fn damaged_chunk_tree_fails_to_open() {
-        let mut image = device_image();
+        let mut image = device_image((0x120000, 0), &[]);
         image[CHUNK_ROOT as usize + 100] ^= 1;
         let device = TestDevice::new("damaged", &image);
         assert!(matches!(
@@ -353,10 +252,10 @@ mod tests {
 
     #[test]
     fn other_devices_are_checked() {
-        let device = TestDevice::new("first", &device_image());
+        let device = TestDevice::new("first", &device_image((0x120000, 0), &[]));
 
         // The same device is not a second one
-        let same = TestDevice::new("same", &device_image());
+        let same = TestDevice::new("same", &device_image((0x120000, 0), &[]));
         assert!(matches!(
             Fs::open(&device.0, std::slice::from_ref(&same.0)),
             Err(Error::Corrupt(msg)) if msg.contains("devid 1")
