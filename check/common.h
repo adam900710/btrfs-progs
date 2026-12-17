@@ -20,6 +20,7 @@
 #ifndef __BTRFS_CHECK_COMMON_H__
 #define __BTRFS_CHECK_COMMON_H__
 
+#include <sys/stat.h>
 #include "kerncompat.h"
 #include "kernel-lib/list.h"
 #include "kernel-shared/ctree.h"
@@ -118,6 +119,11 @@ struct device_extent_tree {
 	struct list_head no_chunk_orphans;
 	struct list_head no_device_orphans;
 };
+
+static inline bool is_special_file(u32 mode)
+{
+	return S_ISCHR(mode) || S_ISBLK(mode) || S_ISFIFO(mode) || S_ISSOCK(mode);
+}
 
 static inline unsigned long btrfs_chunk_record_size(int num_stripes)
 {

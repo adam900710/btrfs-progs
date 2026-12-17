@@ -948,6 +948,8 @@ static bool process_inode_item(struct extent_buffer *eb,
 	if (rec->nlink == 0)
 		rec->errors |= I_ERR_NO_ORPHAN_ITEM;
 	flags = btrfs_inode_flags(eb, item);
+	if (is_special_file(rec->imode) && (rec->isize != 0 || rec->nbytes != 0))
+		rec->errors |= I_ERR_FILE_NBYTES_WRONG;
 	if (S_ISLNK(rec->imode) &&
 	    flags & (BTRFS_INODE_IMMUTABLE | BTRFS_INODE_APPEND))
 		rec->errors |= I_ERR_ODD_INODE_FLAGS;
@@ -2214,7 +2216,12 @@ static int repair_inode_nbytes(struct btrfs_trans_handle *trans,
 	/* Since ret == 0, no need to check anything */
 	ei = btrfs_item_ptr(path->nodes[0], path->slots[0],
 			    struct btrfs_inode_item);
-	btrfs_set_inode_nbytes(path->nodes[0], ei, rec->found_size);
+	if (is_special_file(btrfs_inode_mode(path->nodes[0], ei))) {
+		btrfs_set_inode_nbytes(path->nodes[0], ei, 0);
+		btrfs_set_inode_size(path->nodes[0], ei, 0);
+	} else {
+		btrfs_set_inode_nbytes(path->nodes[0], ei, rec->found_size);
+	}
 	btrfs_mark_buffer_dirty(path->nodes[0]);
 	rec->errors &= ~I_ERR_FILE_NBYTES_WRONG;
 	printf("reset nbytes for ino %llu root %llu\n",

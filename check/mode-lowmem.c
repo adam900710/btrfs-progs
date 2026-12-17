@@ -39,6 +39,7 @@
 #include "common/utils.h"
 #include "common/device-utils.h"
 #include "check/repair.h"
+#include "check/common.h"
 #include "check/mode-common.h"
 #include "check/mode-lowmem.h"
 
@@ -2346,7 +2347,12 @@ static int repair_inode_nbytes_lowmem(struct btrfs_root *root,
 
 	ii = btrfs_item_ptr(path->nodes[0], path->slots[0],
 			    struct btrfs_inode_item);
-	btrfs_set_inode_nbytes(path->nodes[0], ii, nbytes);
+	if (is_special_file(btrfs_inode_mode(path->nodes[0], ii))) {
+		btrfs_set_inode_size(path->nodes[0], ii, 0);
+		btrfs_set_inode_nbytes(path->nodes[0], ii, 0);
+	} else {
+		btrfs_set_inode_nbytes(path->nodes[0], ii, nbytes);
+	}
 	btrfs_mark_buffer_dirty(path->nodes[0]);
 fail:
 	btrfs_commit_transaction(trans, root);
@@ -2731,6 +2737,22 @@ static int check_inode_item(struct btrfs_root *root, struct btrfs_path *path)
 		      root->objectid, inode_id, flags);
 	}
 
+	if (is_special_file(mode) && (isize != 0 || nbytes != 0)) {
+		if (opt_check_repair) {
+			ret = repair_inode_nbytes_lowmem(root, path, inode_id, 0);
+			if (!ret) {
+				nbytes = 0;
+				isize = 0;
+			}
+		}
+		if (!opt_check_repair || ret) {
+			err |= NBYTES_ERROR;
+			error(
+"invalid inode size/nbytes, size %llu nbytes %llu expect 0 for char/blk/fifo/sock files",
+		      isize, nbytes);
+		}
+	}
+
 	while (1) {
 		btrfs_item_key_to_cpu(path->nodes[0], &last_key, path->slots[0]);
 		ret = btrfs_next_item(root, path);
@@ -2897,7 +2919,7 @@ out:
 			}
 		}
 
-		if (!nbytes && !no_holes && extent_end < isize) {
+		if (!nbytes && !no_holes && !is_special_file(mode) && extent_end < isize) {
 			if (opt_check_repair)
 				ret = punch_extent_hole(root, path, inode_id,
 						extent_end, isize - extent_end);
